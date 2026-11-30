@@ -2,8 +2,8 @@
 # Created: 2026-11-27
 # Created by: Lathika
 # Purpose: A second model challenges the checker's uncertain math and figure findings.
-#          Updated 2026-11-30: PDF-text equations are also copied from an image of the page
-#          and always end with a human check instead of "confirmed".
+#          Updated 2026-11-30: a flagged PDF-text equation is not debated. It is copied from an
+#          image of the page and checked afresh; a human sees it only if an error is found.
 
 import base64
 import re
@@ -73,37 +73,30 @@ def is_uncertain(finding):
     return finding.confidence < CONFIDENT or finding.type.endswith("_unsure")
 
 
-def find_material(paper, agent, finding, image_root=vision_checker.REPO_ROOT, copy=""):
-    """(text, images, number) the finding is about, or None if it cannot be located in the paper.
-    number is set only for an equation that was read from PDF text. copy: that equation as read
-    from the page image; it then replaces the garbled text, so the models see one version."""
+def find_step(paper, finding):
+    """The math checker's step for the equation a finding is about, or None."""
+    found = _EQUATION.match(finding.evidence)
+    steps = math_checker.build_steps(paper, numbers=[found.group(1)]) if found else []
+    return steps[0] if steps else None
+
+
+def find_material(paper, agent, finding, image_root=vision_checker.REPO_ROOT):
+    """(text, images) the finding is about, or None if it cannot be located in the paper."""
     if agent == "math_checker":
-        found = _EQUATION.match(finding.evidence)
-        steps = math_checker.build_steps(paper, numbers=[found.group(1)]) if found else []
-        if not steps:
-            return None
-        from_pdf = steps[0]["source"] == "pdf"
-        step, warning = steps[0], ""
-        if from_pdf and copy:
-            step = {**step, "latex": copy}
-            warning = (f"Equation ({step['number']}) below was copied from an image of the page; "
-                       "the copy may contain small mistakes. The other text and equations were "
-                       "read from PDF text and may be garbled.\n")
-        elif from_pdf:
-            warning = "Warning: this equation was read from PDF text and may be garbled.\n"
-        return (warning + math_checker.make_context(step), None,
-                steps[0]["number"] if from_pdf else None)
+        step = find_step(paper, finding)
+        return (math_checker.make_context(step), None) if step else None
     for item in vision_checker.build_items(paper, max_items=None):
         if finding.evidence.startswith(item["id"] + ":"):
             text = (f"{item['id']} caption: {item['caption']}\n"
                     f"Text citing it: {' '.join(item['paragraphs'])}\n")
             if item["kind"] == "table":
-                return text + f"Table text:\n{item['text']}\n", None, None
+                return text + f"Table text:\n{item['text']}\n", None
             image = vision_checker.load_image(item["path"], image_root)
-            return (text + "The figure is attached as an image.\n", [image], None) if image else None
+            return (text + "The figure is attached as an image.\n", [image]) if image else None
     return None
 
 
+# ------------------------------------------- PDF-text equations: copy the image, check afresh
 def save_crop(image, crop_dir, pdf_path, number):
     """Save the equation image for the human check and return its path."""
     path = Path(crop_dir) / f"{Path(pdf_path).stem}_eq{number}.png"
@@ -118,6 +111,36 @@ async def copy_equation(client, image, number):
         model=COPY_MODEL, images=[base64.b64encode(image).decode("ascii")],
         messages=[{"role": "user", "content": COPY_PROMPT.format(n=number)}])
     return reply.text.strip()
+
+
+def recheck_verdict(checked):
+    """Only an error goes to a human. If the model and its numeric test disagree, or there is
+    no readable answer, the equation is "not_verified"."""
+    verdict, test = checked["verdict"], checked["test"]["status"]
+    if verdict == "error" and test != "pass":
+        return "needs_human"
+    if verdict == "ok" and test != "fail":
+        return "rejected"
+    return "not_verified"
+
+
+async def check_from_image(step, record, client, pdf_path, crop_dir):
+    """Copy the equation from the page image and check that copy with the math checker's own
+    prompt. The first report is not passed on, so the model cannot just agree with it."""
+    found = equation_png(pdf_path, step["number"]) if pdf_path else None
+    if not found:
+        record["reason"] = "no image of the equation was available"
+        return
+    if crop_dir:
+        record["image_path"] = save_crop(found[0], crop_dir, pdf_path, step["number"])
+    record["image_copy"] = await copy_equation(client, found[0], step["number"])
+    if not record["image_copy"]:
+        record["reason"] = "the image copy was empty"
+        return
+    checked = await math_checker.check_step({**step, "latex": record["image_copy"]}, client,
+                                            record["verifier_model"])
+    record.update(verdict=recheck_verdict(checked), reason=checked["reason"], recheck=checked,
+                  rechecked=True)
 
 
 def read_verdict(text):
@@ -160,12 +183,16 @@ async def verify_findings(paper, agent, result, client, checker_model, verifier_
                           crop_dir=None):
     """One record per uncertain math or figure finding; result itself is not changed.
 
-    client: used only for the debate, so its time stays out of the checker's latency.
+    client: used only for the verifier, so its time stays out of the checker's latency.
     enabled=False: no model calls, every uncertain finding goes to a human.
     pdf_path: the paper's PDF, used to copy PDF-text equations from the page image. Leave it
     out if the paper's text was altered, because the page would not show the same equation.
     crop_dir: folder where that image is saved, so a human can look at it.
-    A PDF-text equation never ends as "confirmed": it goes to a human ("rejected" can stay).
+
+    Verdicts: LaTeX equations and figures are debated and end "confirmed", "rejected" or
+    "needs_human". PDF-text equations are checked from the image and end "needs_human" (error
+    found), "rejected" (no error) or "not_verified" (unsure, no image, or a failed call). An equation
+    that cannot be located is also "not_verified".
     """
     if agent not in VERIFIER_MODELS:
         return []
@@ -175,41 +202,32 @@ async def verify_findings(paper, agent, result, client, checker_model, verifier_
         if not is_uncertain(finding):
             continue
         record = {"finding_index": index, "type": finding.type, "confidence": finding.confidence,
-                  "verdict": "needs_human", "reason": "", "debated": False,
+                  "verdict": "needs_human", "reason": "", "debated": False, "rechecked": False,
                   "checker_model": checker_model, "verifier_model": verifier_model,
                   "same_model": checker_model == verifier_model,
-                  "challenge": "", "answer": "", "image_copy": "", "copy_error": "",
-                  "image_path": "", "seconds": 0.0}
+                  "challenge": "", "answer": "", "image_copy": "", "image_path": "",
+                  "recheck": None, "seconds": 0.0}
         records.append(record)
         if not enabled:
             record["reason"] = "the verifier is switched off"
             continue
         start = time.perf_counter()
         try:
-            material = find_material(paper, agent, finding, image_root)
-            if material is None:
-                record["reason"] = "the equation, figure or table was not found"
-                continue
-            text, images, number = material
-            if number and pdf_path:
-                try:
-                    found = equation_png(pdf_path, number)
-                    if found:
-                        if crop_dir:
-                            record["image_path"] = save_crop(found[0], crop_dir, pdf_path, number)
-                        record["image_copy"] = await copy_equation(client, found[0], number)
-                except Exception as error:          # debate without the copy
-                    record["copy_error"] = f"{type(error).__name__}: {error}"[:300]
-            if record["image_copy"]:
-                text = find_material(paper, agent, finding, image_root, record["image_copy"])[0]
-            record.update(await debate(text, images, finding, client, checker_model,
-                                       verifier_model))
-            record["debated"] = True
-            if number and record["verdict"] == "confirmed":
-                record["verdict"] = "needs_human"
-                record["reason"] = ("an equation read from PDF text needs a human to confirm it: "
-                                    + record["reason"])
+            step = find_step(paper, finding) if agent == "math_checker" else None
+            if step and step["source"] == "pdf":
+                record["verdict"] = "not_verified"
+                await check_from_image(step, record, client, pdf_path, crop_dir)
+            else:
+                material = find_material(paper, agent, finding, image_root)
+                if material is None:
+                    if agent == "math_checker":     # nothing to show a human
+                        record["verdict"] = "not_verified"
+                    record["reason"] = "the equation, figure or table was not found"
+                    continue
+                record.update(await debate(*material, finding, client, checker_model,
+                                           verifier_model))
+                record["debated"] = True
         except Exception as error:                  # one failed call must not lose the others
-            record["reason"] = f"the debate failed: {type(error).__name__}: {error}"[:300]
+            record["reason"] = f"the verifier failed: {type(error).__name__}: {error}"[:300]
         record["seconds"] = time.perf_counter() - start
     return records

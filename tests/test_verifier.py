@@ -30,7 +30,7 @@ PAPER = ParsedPaper(id="p", equation_meta=[
     EquationInfo(index=1, number="2", latex=r"d = |a|^{2} + |b|^{2}", source="pdf")])
 
 
-def math_result(kind="math_error", confidence=0.5, number="2"):
+def math_result(kind="math_error", confidence=0.5, number="1"):
     return AgentResult(findings=[Finding(type=kind, severity="medium", confidence=confidence,
                                          evidence=f"Equation ({number}): a term is missing.")])
 
@@ -51,7 +51,7 @@ def test_one_round_with_the_right_models_and_history():
     assert [c["model"] for c in client.calls] == ["qwen3:14b", "deepseek-r1:7b", "qwen3:14b"]
     first = client.calls[0]["messages"]
     assert first[0]["role"] == "system" and "sceptical" in first[0]["content"]
-    assert r"|a|^{2}" in first[1]["content"] and "garbled" in first[1]["content"]
+    assert "|a - b|^{2}" in first[1]["content"]
     assert "Show the cross term." in client.calls[1]["messages"][1]["content"]
     last = client.calls[2]["messages"]      # the verifier keeps its own conversation
     assert [m["role"] for m in last] == ["system", "user", "assistant", "user"]
@@ -59,57 +59,70 @@ def test_one_round_with_the_right_models_and_history():
     assert "The cross term is gone." in last[3]["content"]
 
 
-def test_pdf_text_alone_cannot_confirm():
-    [record] = run(replies("confirmed"), math_result())
-    assert record["verdict"] == "needs_human" and "needs a human" in record["reason"]
+PDF_RESULT = math_result(number="2")
+COPY = "d = |a|^{2} + |b|^{2} - COPY"
 
 
-def test_latex_equation_can_be_confirmed():
-    assert run(replies("confirmed"), math_result(number="1"))[0]["verdict"] == "confirmed"
+def fake_image(monkeypatch, found=(b"png", 1, (0, 0, 1, 1))):
+    monkeypatch.setattr(v, "equation_png", lambda path, number: found)
 
 
-def with_copy(*rest, verdict="confirmed"):
-    return FakeClient(*rest, "Q?", "A.", f'{{"verdict": "{verdict}", "reason": "because"}}')
+def answer(verdict):
+    return f'{{"verdict": "{verdict}", "reason": "fresh reason", "confidence": 0.9}}'
 
 
-def test_image_copy_is_blind_and_goes_into_the_debate(monkeypatch):
-    monkeypatch.setattr(v, "equation_png", lambda path, number: (b"png", 1, (0, 0, 1, 1)))
-    client = with_copy("d = |a|^2 - COPY")
-    [record] = run(client, math_result(), pdf_path="paper.pdf")
-    assert record["verdict"] == "needs_human" and record["image_copy"] == "d = |a|^2 - COPY"
-    copy_call = client.calls[0]
-    assert copy_call["model"] == "qwen2.5vl:7b" and copy_call["images"]
-    assert "(2)" in copy_call["messages"][0]["content"]
-    assert "a term is missing" not in str(copy_call["messages"])
-    for call in client.calls[1:3]:
-        text = call["messages"][1]["content"]
-        assert "Equation (2): d = |a|^2 - COPY" in text and "copied from an image" in text
-        assert "Warning: this equation was read" not in text
-        assert text.count("\nEquation (2):") == 1
+def test_pdf_equation_is_checked_afresh_from_the_image(monkeypatch):
+    fake_image(monkeypatch)
+    client = FakeClient(COPY, answer("ok"))
+    [record] = run(client, PDF_RESULT, pdf_path="paper.pdf")
+    assert record["verdict"] == "rejected" and record["rechecked"] and not record["debated"]
+    assert [c["model"] for c in client.calls] == ["qwen2.5vl:7b", "qwen3:14b"]
+    assert client.calls[0]["images"] and "(2)" in client.calls[0]["messages"][0]["content"]
+    assert f"Equation (2): {COPY}" in client.calls[1]["messages"][1]["content"]
+    assert "a term is missing" not in str([c["messages"] for c in client.calls])
 
 
-def test_rejected_stays_rejected_with_a_copy(monkeypatch):
-    monkeypatch.setattr(v, "equation_png", lambda path, number: (b"png", 1, (0, 0, 1, 1)))
-    client = with_copy("copy", verdict="rejected")
-    assert run(client, math_result(), pdf_path="p.pdf")[0]["verdict"] == "rejected"
+def test_pdf_error_goes_to_a_human(monkeypatch):
+    fake_image(monkeypatch)
+    client = FakeClient(COPY, answer("error"), "NONE")      # "NONE": no numeric test
+    [record] = run(client, PDF_RESULT, pdf_path="paper.pdf")
+    assert record["verdict"] == "needs_human" and record["reason"] == "fresh reason"
 
 
-def test_failed_copy_still_debates_but_cannot_confirm(monkeypatch):
-    monkeypatch.setattr(v, "equation_png", lambda path, number: (b"png", 1, (0, 0, 1, 1)))
-    [record] = run(with_copy(TimeoutError("slow")), math_result(), pdf_path="p.pdf")
-    assert record["debated"] and record["verdict"] == "needs_human"
-    assert "TimeoutError" in record["copy_error"]
+def test_pdf_unsure_or_unreadable_is_not_verified(monkeypatch):
+    fake_image(monkeypatch)
+    assert run(FakeClient(COPY, answer("unsure")), PDF_RESULT,
+               pdf_path="p.pdf")[0]["verdict"] == "not_verified"
+    assert run(FakeClient(COPY, "maybe", "maybe"), PDF_RESULT,
+               pdf_path="p.pdf")[0]["verdict"] == "not_verified"
 
 
-def test_equation_not_on_the_page_cannot_confirm(monkeypatch):
-    monkeypatch.setattr(v, "equation_png", lambda path, number: None)
-    [record] = run(with_copy(), math_result(), pdf_path="p.pdf")
-    assert record["image_copy"] == "" and record["verdict"] == "needs_human"
+def test_disagreement_with_the_numeric_test_is_not_verified():
+    def checked(verdict, test):
+        return v.recheck_verdict({"verdict": verdict, "test": {"status": test}})
+    assert checked("error", "fail") == "needs_human" and checked("error", "error") == "needs_human"
+    assert checked("error", "pass") == "not_verified" and checked("ok", "fail") == "not_verified"
+    assert checked("ok", "pass") == "rejected" and checked("unchecked", "none") == "not_verified"
+
+
+def test_no_image_means_not_verified_without_calls(monkeypatch):
+    fake_image(monkeypatch, None)
+    for options in ({}, {"pdf_path": "p.pdf"}):
+        client = FakeClient()
+        [record] = run(client, PDF_RESULT, **options)
+        assert record["verdict"] == "not_verified" and client.calls == []
+
+
+def test_empty_copy_or_failed_call_is_not_verified(monkeypatch):
+    fake_image(monkeypatch)
+    assert run(FakeClient(""), PDF_RESULT, pdf_path="p.pdf")[0]["verdict"] == "not_verified"
+    [record] = run(FakeClient(TimeoutError("slow")), PDF_RESULT, pdf_path="p.pdf")
+    assert record["verdict"] == "not_verified" and "TimeoutError" in record["reason"]
 
 
 def test_equation_image_is_saved_for_the_human(monkeypatch, tmp_path):
-    monkeypatch.setattr(v, "equation_png", lambda path, number: (b"png", 1, (0, 0, 1, 1)))
-    [record] = run(with_copy(TimeoutError("slow")), math_result(), pdf_path="paper.pdf",
+    fake_image(monkeypatch)
+    [record] = run(FakeClient(TimeoutError("slow")), PDF_RESULT, pdf_path="paper.pdf",
                    crop_dir=tmp_path / "crops")
     saved = tmp_path / "crops" / "paper_eq2.png"
     assert record["image_path"] == str(saved) and saved.read_bytes() == b"png"
@@ -117,8 +130,8 @@ def test_equation_image_is_saved_for_the_human(monkeypatch, tmp_path):
 
 def test_latex_equation_is_not_copied(monkeypatch):
     monkeypatch.setattr(v, "equation_png", lambda path, number: 1 / 0)
-    [record] = run(with_copy(), math_result(number="1"), pdf_path="p.pdf")
-    assert record["verdict"] == "confirmed" and record["copy_error"] == ""
+    [record] = run(replies("confirmed"), math_result(), pdf_path="p.pdf")
+    assert record["verdict"] == "confirmed" and not record["rechecked"]
 
 
 def test_rejected_and_needs_human():
@@ -161,7 +174,7 @@ def test_same_model_is_flagged():
 def test_unknown_equation_makes_no_calls():
     client = FakeClient()
     [record] = run(client, math_result(number="9"))
-    assert record["verdict"] == "needs_human" and client.calls == []
+    assert record["verdict"] == "not_verified" and client.calls == []
 
 
 def test_other_agents_are_not_debated():
