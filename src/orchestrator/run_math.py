@@ -261,9 +261,9 @@ def main():
         print("Agent-reported needs human review:", result["needs_human"])
         print("Findings:")
         print(json.dumps(result["findings"], indent=2))
-        review = output["orchestration_review"]
-        print("Orchestration assessment:", review["assessment"])
-        print("Needs human review:", review["needs_human"])
+    review = output["orchestration_review"]
+    print("Orchestration assessment:", review["assessment"])
+    print("Needs human review:", review["needs_human"])
 
     for reason in review["reasons"]:
         print(f"  - {reason}")
