@@ -35,6 +35,11 @@ def main():
     parser.add_argument("--timeout", type=positive, default=180)
     parser.add_argument("--url", default="http://127.0.0.1:11500")
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument(
+        "--burst-only",
+        action="store_true",
+        help="Run only the burst workloads.",
+    )
     args = parser.parse_args()
 
     if len(args.papers) not in (1, 4):
@@ -59,10 +64,11 @@ def main():
     ]
     if len(args.papers) == 4:
         workloads.append(("burst_4papers", args.papers, "burst", None))
-    workloads.extend([
-        ("arrival_low", args.papers, "poisson", args.low_rate),
-        ("arrival_high", args.papers, "poisson", args.high_rate),
-    ])
+    if not args.burst_only:
+        workloads.extend([
+            ("arrival_low", args.papers, "poisson", args.low_rate),
+            ("arrival_high", args.papers, "poisson", args.high_rate),
+        ])
 
     workload_info = []
     for name, paths, arrival, rate in workloads:

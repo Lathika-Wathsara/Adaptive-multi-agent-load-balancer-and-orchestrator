@@ -9,11 +9,12 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+from functools import partial
 
 from src.ingest.models import ParsedPaper, from_json
 from src.orchestrator.experiment_router import POLICIES
 from src.orchestrator.experiment_runner import positive
-from src.orchestrator.paper_workflow import WorkflowState, run_workflow
+from src.orchestrator.paper_workflow import WorkflowState, run_workflow, check_references_isolated
 from src.serving.client import LLMClient
 
 
@@ -26,8 +27,17 @@ async def run(args):
                    equations=args.equations, figures=args.figures, references=args.references,
                    reviewer_model=None if args.structured_only else args.reviewer_model,
                    task_timeout=args.timeout, image_root=args.image_root)
+    extensions = None
+    if args.novelty or args.verify:
+        from src.orchestrator.demo_extensions import DemoExtensions
+        extensions = DemoExtensions(novelty=args.novelty, verify=args.verify,
+            paper_year=args.paper_year, timeout=args.extension_timeout, url=args.url,
+            cache_dir=args.output / "novelty_search_cache", pdf_path=args.pdf,
+            crop_dir=args.output / "verification_crops" if args.pdf else None)
     # Construction validates the plan/calibration without network/model requests.
-    state = WorkflowState(paper, None, None, None, **options)
+    state = WorkflowState(paper, None, None, None, extensions=extensions,
+        reference_check=partial(check_references_isolated, cache_dir=args.output / "reference_search_cache"),
+        **options)
     try:
         revision = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[2], text=True,
@@ -44,6 +54,11 @@ async def run(args):
         "execution_mode": "real", "per_model_limit": 1, "total_limit": 2,
         "budget_scope": "math_and_vision_only",
         "coordinator": "deterministic_task_assignment_via_autogen_messages",
+        "novelty_enabled": args.novelty, "verification_enabled": args.verify,
+        "paper_year": args.paper_year, "extension_timeout": args.extension_timeout,
+        "pdf_path": str(args.pdf) if args.pdf else None,
+        "extension_cost_scope": "outside_specialist_budget",
+        "additional_models": list(extensions.extra_models) if extensions else [],
     }
     if args.dry_run:
         print(json.dumps(manifest, indent=2))
@@ -52,8 +67,7 @@ async def run(args):
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     with ((args.output / "calls.jsonl").open("x") as calls,
           (args.output / "events.jsonl").open("x") as events):
-        from src.orchestrator.experiment_runner import LoggedBackend
-        state.pool.client = LoggedBackend(LLMClient(use_mock=False, ollama_url=args.url))
+        state.set_backend(LLMClient(use_mock=False, ollama_url=args.url))
         state.call_log, state.event_log = calls, events
         report = await run_workflow(state, args.workflow_timeout)
     (args.output / "review.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
@@ -87,7 +101,17 @@ def main():
     parser.add_argument("--latency-target", type=positive)
     parser.add_argument("--budget", type=positive)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--novelty", action="store_true", help="Enable optional novelty checks outside the benchmark.")
+    parser.add_argument("--verify", action="store_true", help="Verify uncertain math/vision findings using Microsoft AutoGen.")
+    parser.add_argument("--paper-year", type=int, help="Actual paper year / declared synthetic cutoff for novelty retrieval.")
+    parser.add_argument("--extension-timeout", type=positive, default=300)
+    parser.add_argument("--pdf", type=Path, help="Matching unaltered PDF for equation-image rechecks; omitted by default.")
+    parser.add_argument("--confirm-pdf-matches", action="store_true", help="Confirm PDF equations match the parsed input exactly.")
     args = parser.parse_args()
+    if args.novelty and (args.paper_year is None or not 1000 <= args.paper_year <= 9999):
+        parser.error("--novelty requires an explicit four-digit --paper-year.")
+    if args.pdf and (not args.verify or not args.confirm_pdf_matches or not args.pdf.is_file()):
+        parser.error("--pdf requires --verify, --confirm-pdf-matches and an existing matching PDF.")
     if min(args.equations, args.figures, args.references) < 0:
         parser.error("Task counts must be nonnegative.")
     if args.router in ("performance-aware", "cost-aware") and not args.calibration:
