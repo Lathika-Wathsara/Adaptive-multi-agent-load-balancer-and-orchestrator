@@ -4,14 +4,17 @@
 # Purpose: A second model challenges the checker's uncertain math and figure findings.
 #          Updated 2026-11-30: a flagged PDF-text equation is not debated. It is copied from an
 #          image of the page and checked afresh; a human sees it only if an error is found.
+#          Updated 2026-12-01: the debate runs on Microsoft AutoGen Core.
 
+import asyncio
 import base64
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
-from ag2 import Agent
-from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput
+from autogen_core import (AgentId, CancellationToken, MessageContext, RoutedAgent,
+                          SingleThreadedAgentRuntime, message_handler)
 
 from src.agents import math_checker, vision_checker
 from src.tools.equation_image import equation_png
@@ -38,34 +41,36 @@ COPY_PROMPT = ("The image shows an equation from a research paper, with its numb
 _EQUATION = re.compile(r"^Equation \((\S+?)\):")
 
 
-# ------------------------------------------------------ AG2 model backed by our own client
-class PoolConfig:
-    """AG2 model setting that sends each call through a client with
-    async call_model(model=..., messages=..., images=...), so latency is measured as usual."""
+# ------------------------------------------- AutoGen agent that answers through our client
+@dataclass
+class Ask:
+    text: str
 
-    provider = "ollama"
 
-    def __init__(self, client, model, images=None):
+@dataclass
+class Reply:
+    text: str
+
+
+class ModelAgent(RoutedAgent):
+    """An AutoGen agent backed by one model. It keeps its own conversation and calls it through
+    a client with async call_model(model=..., messages=..., images=...), so latency is measured
+    as usual."""
+
+    def __init__(self, prompt, client, model, images=None):
+        super().__init__("Take part in the check of one finding.")
         self.client, self.model, self.images = client, model, images
+        self.messages = [{"role": "system", "content": prompt}]
 
-    def copy(self):
-        return self
-
-    def create(self):
-        return self._call
-
-    async def _call(self, events, context, **_):
-        messages = [{"role": "system", "content": "\n".join(context.prompt)}]
-        for event in events:
-            if isinstance(event, ModelRequest):
-                text = "\n".join(p.content for p in event.parts if isinstance(p, TextInput))
-                messages.append({"role": "user", "content": text})
-            elif isinstance(event, ModelResponse):
-                messages.append({"role": "assistant", "content": event.content or ""})
-        reply = await self.client.call_model(model=self.model, messages=messages, images=self.images)
-        message = ModelMessage(reply.text)
-        await context.send(message)
-        return ModelResponse(message)
+    @message_handler
+    async def answer(self, message: Ask, ctx: MessageContext) -> Reply:
+        messages = [*self.messages, {"role": "user", "content": message.text}]
+        call = asyncio.ensure_future(self.client.call_model(
+            model=self.model, messages=messages, images=self.images))
+        ctx.cancellation_token.link_future(call)    # cancelling the debate stops the call
+        reply = await call
+        self.messages = [*messages, {"role": "assistant", "content": reply.text}]
+        return Reply(reply.text)
 
 
 # -------------------------------------------------------------- what the verifier looks at
@@ -155,27 +160,45 @@ def read_verdict(text):
 # ---------------------------------------------------------------------- one conversation
 async def debate(material, images, finding, client, checker_model, verifier_model):
     """One round: the verifier challenges, the checker answers, the verifier decides."""
-    verifier = Agent("verifier", prompt=VERIFIER_PROMPT,
-                     config=PoolConfig(client, verifier_model, images))
-    checker = Agent("checker", prompt=CHECKER_PROMPT,
-                    config=PoolConfig(client, checker_model, images))
-    case = f"{material}\nReported finding ({finding.type}): {finding.evidence}\n\n"
+    runtime = SingleThreadedAgentRuntime()
+    cancellation = CancellationToken()
+    await ModelAgent.register(runtime, "verifier", lambda: ModelAgent(
+        VERIFIER_PROMPT, client, verifier_model, images))
+    await ModelAgent.register(runtime, "checker", lambda: ModelAgent(
+        CHECKER_PROMPT, client, checker_model, images))
+    runtime.start()
 
-    challenge = await verifier.ask(
-        case + "Do not solve the problem yet. Ask the checker one short question (at most 60 "
-               "words) whose answer would show whether this report is right.")
-    answer = await checker.ask(
-        case + f"Reviewer's challenge: {challenge.body}\n\n"
-               "Answer in at most 150 words and say whether you still stand by the report.")
-    decision = await challenge.ask(
-        f"The checker answered: {answer.body}\n\n"
-        "Check the material yourself and decide. confirmed: the paper really has this flaw. "
-        "rejected: the paper is correct here. needs_human: you cannot tell from this material. "
-        'Reply with one JSON object only: {"verdict": "confirmed" or "rejected" or '
-        '"needs_human", "reason": "one sentence"}')
-    verdict, reason = read_verdict(decision.body or "")
-    return {"verdict": verdict, "reason": reason,
-            "challenge": challenge.body, "answer": answer.body}
+    async def ask(name, text):
+        reply = await runtime.send_message(Ask(text), recipient=AgentId(name, "default"),
+                                           cancellation_token=cancellation)
+        return reply.text
+
+    case = f"{material}\nReported finding ({finding.type}): {finding.evidence}\n\n"
+    try:
+        challenge = await ask(
+            "verifier", case + "Do not solve the problem yet. Ask the checker one short question "
+                               "(at most 60 words) whose answer would show whether this report "
+                               "is right.")
+        answer = await ask(
+            "checker", case + f"Reviewer's challenge: {challenge}\n\n"
+                              "Answer in at most 150 words and say whether you still stand by "
+                              "the report.")
+        decision = await ask(
+            "verifier",
+            f"The checker answered: {answer}\n\n"
+            "Check the material yourself and decide. confirmed: the paper really has this flaw. "
+            "rejected: the paper is correct here. needs_human: you cannot tell from this "
+            "material. "
+            'Reply with one JSON object only: {"verdict": "confirmed" or "rejected" or '
+            '"needs_human", "reason": "one sentence"}')
+    finally:
+        cancellation.cancel()
+        try:
+            await runtime.stop_when_idle()
+        finally:
+            await runtime.close()
+    verdict, reason = read_verdict(decision)
+    return {"verdict": verdict, "reason": reason, "challenge": challenge, "answer": answer}
 
 
 async def verify_findings(paper, agent, result, client, checker_model, verifier_model=None,

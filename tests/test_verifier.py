@@ -6,6 +6,8 @@
 import asyncio
 import base64
 
+import pytest
+
 from src.agents import verifier as v
 from src.common.schemas import AgentResult, Finding, ModelResponse
 from src.ingest.models import EquationInfo, FigureInfo, ParsedPaper
@@ -148,6 +150,35 @@ def test_failed_call_goes_to_a_human():
     [record] = run(FakeClient("a", TimeoutError("slow")), math_result())
     assert record["verdict"] == "needs_human" and not record["debated"]
     assert "TimeoutError" in record["reason"]
+
+
+class SlowClient:
+    """Never replies; records whether its call was cancelled."""
+
+    def __init__(self):
+        self.started, self.cancelled = asyncio.Event(), False
+
+    async def call_model(self, model, messages, images=None):
+        self.started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
+def test_cancelling_stops_the_running_model_call():
+    async def go():
+        client = SlowClient()
+        task = asyncio.create_task(v.verify_findings(PAPER, "math_checker", math_result(),
+                                                     client, "deepseek-r1:7b"))
+        await asyncio.wait_for(client.started.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert client.cancelled
+
+    asyncio.run(go())
 
 
 def test_confident_findings_are_left_alone():
